@@ -8,13 +8,13 @@ It was made for the voice input of the [hqc](https://github.com/DrZlo13/HQC) hub
 
 ```
 PCM16 (8–48 kHz) -> resample to 16 kHz -> Silero VAD
-   speech -> streaming GigaAM-v4 RNN-T (320 ms lookahead)    -> ...transcription.delta
+   speech -> streaming GigaAM-v4 RNN-T (160 ms lookahead)    -> ...transcription.delta
    item end -> the item's audio once more, full context        -> ...transcription.completed
 ```
 
 - Deltas come from the streaming decoder as the speech arrives.
 - The `completed` transcript re-decodes the whole item with full context. On our test set this is 2–3 WER points better than the streamed text. The `e2e` head adds punctuation and capitalization.
-- With `turn_detection: null` (manual commits, as the hqc hub sends), a long pause (1.5 s), or a short one after 20 s of speech, splits the audio into items. This keeps the full-context pass short (30 s at most). These internal splits send no `input_audio_buffer.committed`; only the client's `commit` does.
+- With `turn_detection: null` (manual commits, as the hqc hub sends), a pause of 0.7 s, or one of 0.3 s after 10 s of speech, splits the audio into items. This keeps the full-context pass short (30 s at most), so the final text after the last commit comes in 0.1–0.4 s instead of 1.5–2 s for a long item. An item with less than 250 ms of voiced audio (a click, a breath) gets an empty transcript. These internal splits send no `input_audio_buffer.committed`; only the client's `commit` does.
 - With `turn_detection: {"type": "server_vad"}`, each turn becomes an item, with `speech_started`, `speech_stopped` and `committed`, like OpenAI.
 - The weights are loaded once and shared. Each session keeps its own decoder state and runs its own thread with one ONNX thread.
 
@@ -53,12 +53,13 @@ python ws_client.py ws://localhost:8000/v1/realtime some.wav --key secret
 | `ASR_KEY` | unset | if set, the handshake must carry `Authorization: Bearer <key>` (401 otherwise) |
 | `ASR_PORT` | `8000` | |
 | `ASR_MAX_SESSIONS` | `3` | further sessions get an `error` ("busy") and close 1013 |
-| `ASR_CONTEXT_MS` | `320` | streaming lookahead: 160, 320 or 640 |
+| `ASR_CONTEXT_MS` | `160` | streaming lookahead: 160, 320 or 640; word latency (median / p90) 0.25/0.43 s, 0.36/0.61 s, 0.55/0.88 s; 160 costs about 1.3x the CPU of 320 |
 | `ASR_HEAD` | `e2e` | `e2e`: punctuated text; `raw`: lowercase words, numbers as words |
 | `ASR_THREADS` | `1` | ONNX threads per call; more is slower for the small streaming chunks |
 | `ASR_VAD_THRESHOLD` | `0.5` | Silero speech probability |
 | `ASR_PREFIX_MS` | `300` | audio kept before the detected start of speech |
-| `ASR_PAUSE_MS` / `ASR_SOFT_MAX_S` / `ASR_SOFT_PAUSE_MS` / `ASR_HARD_MAX_S` | `1500` / `20` / `400` / `30` | item splitting in manual mode |
+| `ASR_PAUSE_MS` / `ASR_SOFT_MAX_S` / `ASR_SOFT_PAUSE_MS` / `ASR_HARD_MAX_S` | `700` / `10` / `300` / `30` | item splitting in manual mode |
+| `ASR_MIN_SPEECH_MS` | `250` | items with less voiced audio get an empty transcript |
 | `ASR_IDLE_S` | `120` | close a session with no events for this long |
 | `ASR_MODEL_NAME` / `ASR_LANGUAGE` | `gigaam-v4` / `ru` | only echoed in the session object |
 

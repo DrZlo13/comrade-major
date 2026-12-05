@@ -39,15 +39,16 @@ LANGUAGE = env("ASR_LANGUAGE", "ru")
 KEY = env("ASR_KEY") or None
 PORT = int(env("ASR_PORT", "8000"))
 MAX_SESSIONS = int(env("ASR_MAX_SESSIONS", "3"))
-CONTEXT_MS = int(env("ASR_CONTEXT_MS", "320"))          # 160, 320 or 640
+CONTEXT_MS = int(env("ASR_CONTEXT_MS", "160"))          # 160, 320 or 640
 HEAD = env("ASR_HEAD", "e2e")                           # e2e: punctuated; raw: plain words
 IDLE_S = float(env("ASR_IDLE_S", "120"))                # close a session silent this long
 VAD_THRESHOLD = float(env("ASR_VAD_THRESHOLD", "0.5"))
 PREFIX_MS = int(env("ASR_PREFIX_MS", "300"))            # audio kept before speech starts
-PAUSE_MS = int(env("ASR_PAUSE_MS", "1500"))             # manual mode: a pause this long ends an item
-SOFT_MAX_S = float(env("ASR_SOFT_MAX_S", "20"))         # past this, a short pause ends an item
-SOFT_PAUSE_MS = int(env("ASR_SOFT_PAUSE_MS", "400"))
+PAUSE_MS = int(env("ASR_PAUSE_MS", "700"))             # manual mode: a pause this long ends an item
+SOFT_MAX_S = float(env("ASR_SOFT_MAX_S", "10"))         # past this, a short pause ends an item
+SOFT_PAUSE_MS = int(env("ASR_SOFT_PAUSE_MS", "300"))
 HARD_MAX_S = float(env("ASR_HARD_MAX_S", "30"))         # an item never grows longer
+MIN_SPEECH_MS = int(env("ASR_MIN_SPEECH_MS", "250"))    # an item with less voiced audio is noise: empty text
 FEED_MS = int(env("ASR_FEED_MS", "0"))                  # audio gathered per streaming-decoder call (0: every frame)
 THREADS = int(env("ASR_THREADS", "1"))                  # ONNX threads per model call
 DEFAULT_RATE = 24000
@@ -95,6 +96,7 @@ class Engine:
         self.seg = []
         self.feed_buf = []              # frames waiting for the streaming decoder
         self.silence_ms = 0
+        self.voiced_ms = 0              # frames of the current item above the threshold
         self.last_item = None
         self.samples = 0                # 16 kHz samples consumed, for audio_*_ms
         self.audio_s = 0.0
@@ -138,6 +140,8 @@ class Engine:
         self.seg.append(frame)
         self.feed_buf.append(frame)
         out = self._feed_buffered()
+        if prob >= threshold:
+            self.voiced_ms += FRAME_MS
         self.silence_ms = self.silence_ms + FRAME_MS if prob < threshold - 0.15 else 0
         dur = len(self.seg) * FRAME / SR
         if self.server_vad:
@@ -153,6 +157,7 @@ class Engine:
         self.seg = list(self.prefix)
         self.prefix.clear()
         self.silence_ms = 0
+        self.voiced_ms = FRAME_MS       # the frame that opened the item
         self.stream.reset_state()
         out = []
         if self.server_vad:
@@ -195,7 +200,9 @@ class Engine:
             out.append({"type": "input_audio_buffer.speech_stopped",
                         "audio_end_ms": self.samples * 1000 // SR, "item_id": item})
         text, dur = "", 0.0
-        if audio is not None:
+        if audio is not None and self.voiced_ms < MIN_SPEECH_MS:
+            dur = len(audio) / SR       # a click or a breath: no text
+        elif audio is not None:
             dur = len(audio) / SR
             self.full.reset_state()
             text = self.full.transcribe_partial(torch.from_numpy(audio), final=True)[HEAD].text.strip()
