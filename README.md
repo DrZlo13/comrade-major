@@ -2,7 +2,7 @@
 
 A CPU speech recognizer for Russian (and English) built on [GigaAM-v4](https://github.com/salute-developers/GigaAM). It speaks the OpenAI Realtime transcription protocol over WebSocket.
 
-It was made for the voice input of the hqc hub (`HQC_ASR_URL`), and any client of OpenAI's `/v1/realtime?intent=transcription` should work with it too.
+It was made for the voice input of the [hqc](https://github.com/DrZlo13/HQC) hub (`HQC_ASR_URL`), and any client of OpenAI's `/v1/realtime?intent=transcription` should work with it too.
 
 ## How it works
 
