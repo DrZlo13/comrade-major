@@ -14,7 +14,7 @@ PCM16 (8–48 kHz) -> resample to 16 kHz -> Silero VAD
 
 - Deltas come from the streaming decoder as the speech arrives.
 - The `completed` transcript re-decodes the whole item with full context. On our test set this is 2–3 WER points better than the streamed text. The `e2e` head adds punctuation and capitalization.
-- With `turn_detection: null` (manual commits, as the hqc hub sends), a pause of 0.7 s, or one of 0.3 s after 10 s of speech, splits the audio into items. This keeps the full-context pass short (30 s at most), so the final text after the last commit comes in 0.1–0.4 s instead of 1.5–2 s for a long item. An item with less than 250 ms of voiced audio (a click, a breath) gets an empty transcript. These internal splits send no `input_audio_buffer.committed`; only the client's `commit` does.
+- With `turn_detection: null` (manual commits, as the hqc hub sends), a pause of 0.7 s, or one of 0.3 s after 10 s of speech, splits the audio into items. This keeps the full-context pass short (30 s at most), so the final text after the last commit comes in 0.1–0.4 s instead of 1.5–2 s for a long item. An item with less than 250 ms of voiced audio (a click, a breath) gets an empty transcript. Continuous speech with no such pauses still makes long items, so the final pass of an item longer than about 6 s is cut at its quietest frames (by the VAD) into pieces, which are decoded in parallel and joined: 25 s of speech without pauses is finalized in about 0.9 s instead of 3 s on 4 cores. These internal splits send no `input_audio_buffer.committed`; only the client's `commit` does.
 - With `turn_detection: {"type": "server_vad"}`, each turn becomes an item, with `speech_started`, `speech_stopped` and `committed`, like OpenAI.
 - The weights are loaded once and shared. Each session keeps its own decoder state and runs its own thread with one ONNX thread.
 
@@ -60,6 +60,7 @@ python ws_client.py ws://localhost:8000/v1/realtime some.wav --key secret
 | `ASR_PREFIX_MS` | `300` | audio kept before the detected start of speech |
 | `ASR_PAUSE_MS` / `ASR_SOFT_MAX_S` / `ASR_SOFT_PAUSE_MS` / `ASR_HARD_MAX_S` | `700` / `10` / `300` / `30` | item splitting in manual mode |
 | `ASR_MIN_SPEECH_MS` | `250` | items with less voiced audio get an empty transcript |
+| `ASR_PIECE_S` / `ASR_FULL_WORKERS` | `6` / `4` | piece length and threads of the parallel full-context pass |
 | `ASR_IDLE_S` | `120` | close a session with no events for this long |
 | `ASR_MODEL_NAME` / `ASR_LANGUAGE` | `gigaam-v4` / `ru` | only echoed in the session object |
 

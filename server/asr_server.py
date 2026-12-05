@@ -51,6 +51,8 @@ HARD_MAX_S = float(env("ASR_HARD_MAX_S", "30"))         # an item never grows lo
 MIN_SPEECH_MS = int(env("ASR_MIN_SPEECH_MS", "250"))    # an item with less voiced audio is noise: empty text
 FEED_MS = int(env("ASR_FEED_MS", "0"))                  # audio gathered per streaming-decoder call (0: every frame)
 THREADS = int(env("ASR_THREADS", "1"))                  # ONNX threads per model call
+PIECE_S = float(env("ASR_PIECE_S", "6"))                # a longer item's final pass is cut into pieces ...
+FULL_WORKERS = int(env("ASR_FULL_WORKERS", "4"))        # ... decoded in parallel by this many threads
 DEFAULT_RATE = 24000
 RATES = range(8000, 48001)
 SR = 16000
@@ -58,6 +60,17 @@ FRAME = 512                                             # Silero frame at 16 kHz
 FRAME_MS = FRAME * 1000 // SR
 
 log = logging.getLogger("asr")
+
+
+def join_pieces(texts):
+    """Join the texts of pieces cut mid-sentence: a piece after one that does not end a
+    sentence starts lowercase (unless its first word looks like an acronym or a name in Latin)."""
+    out = ""
+    for t in texts:
+        if out and out[-1] not in ".!?…" and t[:1].isupper() and not t[1:2].isupper() and not t[:1].isascii():
+            t = t[0].lower() + t[1:]
+        out = f"{out} {t}" if out else t
+    return out
 
 
 def new_id(prefix):
@@ -73,25 +86,50 @@ class Shared:
         self.sessions, self.cfg = load_onnx(MODEL_DIR, prefix, num_threads=THREADS)
         self.stream_model = _Model(self.cfg, self.sessions, streaming=True)
         self.full_model = _Model(self.cfg, self.sessions, streaming=False)
+        self.pool = ThreadPoolExecutor(FULL_WORKERS, thread_name_prefix="full")
 
-    def runners(self):
-        stream = OnnxGigaAMStreaming(self.cfg, self.sessions, future_context_ms=CONTEXT_MS,
-                                     _model=self.stream_model)
-        full = OnnxGigaAMStreaming(self.cfg, self.sessions, streaming=False, _model=self.full_model)
-        return stream, full
+    def stream_runner(self):
+        return OnnxGigaAMStreaming(self.cfg, self.sessions, future_context_ms=CONTEXT_MS,
+                                   _model=self.stream_model)
+
+    def full_text(self, audio):
+        """Full-context text of one piece of audio (any thread)."""
+        runner = OnnxGigaAMStreaming(self.cfg, self.sessions, streaming=False, _model=self.full_model)
+        return runner.transcribe_partial(torch.from_numpy(audio), final=True)[HEAD].text.strip()
+
+    def full_text_parallel(self, frames, probs):
+        """Full-context text of an item. A long item is cut at its quietest frames into pieces
+        of about PIECE_S, decoded in parallel: the wait after the last commit then does not grow
+        with the length of the last item."""
+        n = len(frames)
+        pieces = max(1, round(n * FRAME / SR / PIECE_S))
+        cuts, window = [0], int(1.5 * SR / FRAME)
+        for j in range(1, pieces):
+            ideal = j * n // pieces
+            lo, hi = max(cuts[-1] + 1, ideal - window), min(n - 1, ideal + window)
+            if lo >= hi:
+                continue
+            cuts.append(lo + int(np.argmin(probs[lo:hi])))
+        cuts.append(n)
+        chunks = [np.concatenate(frames[a:b]) for a, b in zip(cuts, cuts[1:]) if b > a]
+        texts = [t for t in self.pool.map(self.full_text, chunks) if t]
+        return join_pieces(texts)
 
 
 class Engine:
     """Synchronous per-session audio pipeline; runs in the session's own thread."""
 
     def __init__(self, shared):
-        self.stream, self.full = shared.runners()
+        self.shared = shared
+        self.stream = shared.stream_runner()
         self.vad = load_silero_vad(onnx=True)
         self.rate = DEFAULT_RATE
         self.resampler = None
         self.server_vad = None          # None = manual commits; else dict of VAD params
         self.pending = np.zeros(0, np.float32)
         self.prefix = deque(maxlen=max(1, PREFIX_MS // FRAME_MS))
+        self.prefix_probs = deque(maxlen=self.prefix.maxlen)
+        self.probs = []                 # VAD probability of each frame of the current item
         self.item = None                # current item id while speech is open
         self.seg = []
         self.feed_buf = []              # frames waiting for the streaming decoder
@@ -134,10 +172,12 @@ class Engine:
         threshold = self.server_vad["threshold"] if self.server_vad else VAD_THRESHOLD
         if self.item is None:
             self.prefix.append(frame)
+            self.prefix_probs.append(prob)
             if prob < threshold:
                 return []
             return self._open()
         self.seg.append(frame)
+        self.probs.append(prob)
         self.feed_buf.append(frame)
         out = self._feed_buffered()
         if prob >= threshold:
@@ -154,8 +194,9 @@ class Engine:
 
     def _open(self):
         self.item = new_id("item")
-        self.seg = list(self.prefix)
+        self.seg, self.probs = list(self.prefix), list(self.prefix_probs)
         self.prefix.clear()
+        self.prefix_probs.clear()
         self.silence_ms = 0
         self.voiced_ms = FRAME_MS       # the frame that opened the item
         self.stream.reset_state()
@@ -204,8 +245,7 @@ class Engine:
             dur = len(audio) / SR       # a click or a breath: no text
         elif audio is not None:
             dur = len(audio) / SR
-            self.full.reset_state()
-            text = self.full.transcribe_partial(torch.from_numpy(audio), final=True)[HEAD].text.strip()
+            text = self.shared.full_text_parallel(self.seg, np.array(self.probs + [0.0] * (len(self.seg) - len(self.probs))))
         if not vad_ended or self.server_vad:
             out.append({"type": "input_audio_buffer.committed", "previous_item_id": self.last_item,
                         "item_id": item})
@@ -213,7 +253,7 @@ class Engine:
                     "content_index": 0, "transcript": text,
                     "usage": {"type": "duration", "seconds": round(dur, 2)}})
         self.last_item = item
-        self.item, self.seg, self.feed_buf, self.silence_ms = None, [], [], 0
+        self.item, self.seg, self.probs, self.feed_buf, self.silence_ms = None, [], [], [], 0
         self.items += 1
         return out
 
@@ -237,7 +277,8 @@ class Engine:
     def clear(self):
         self.pending = np.zeros(0, np.float32)
         self.prefix.clear()
-        self.item, self.seg, self.feed_buf, self.silence_ms = None, [], [], 0
+        self.item, self.seg, self.probs, self.feed_buf, self.silence_ms = None, [], [], [], 0
+        self.prefix_probs.clear()
         self.stream.reset_state()
         self.vad.reset_states()
 
